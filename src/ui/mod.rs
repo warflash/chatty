@@ -563,6 +563,8 @@ pub struct App {
     scroll_target: f32,
     content_h: f32,
     viewport_h: f32,
+    /// Scrollbar drag in progress: cursor offset from the thumb's top (DIPs).
+    drag: Option<f32>,
     pub devices: Vec<String>,
     pub search: TextField,
     pub new_word: TextField,
@@ -590,6 +592,7 @@ impl App {
             scroll_target: 0.0,
             content_h: 0.0,
             viewport_h: 0.0,
+            drag: None,
             devices: Vec::new(),
             search: TextField::default(),
             new_word: TextField::default(),
@@ -625,6 +628,17 @@ fn reload_report(report: Arc<Mutex<Option<Result<Report, String>>>>, loading: Ar
 }
 
 const SIDEBAR_W: f32 = 232.0;
+/// Width of the scrollbar's hit zone at the window's right edge (DIPs).
+const SCROLLBAR_HIT_W: f32 = 12.0;
+
+/// Content scrollbar thumb as (top, height) in DIPs, or None when the page fits.
+fn thumb(content_h: f32, h: f32, scroll: f32) -> Option<(f32, f32)> {
+    if content_h <= h + 1.0 {
+        return None;
+    }
+    let bar_h = (h * h / content_h).max(40.0);
+    Some(((scroll / (content_h - h)) * (h - bar_h), bar_h))
+}
 
 fn frame_window(app: &mut App, hwnd: HWND) -> Vec<Action> {
     let mut rc = RECT::default();
@@ -648,6 +662,24 @@ fn frame_window(app: &mut App, hwnd: HWND) -> Vec<Action> {
 /// Draws one frame of `w` x `h` DIPs into `app.gfx`.
 fn frame(app: &mut App, w: f32, h: f32, dpi: f32) -> Vec<Action> {
     let mut actions = Vec::new();
+    // Scrollbar drag (geometry from last frame's content height). Pressing the
+    // thumb grabs it where pressed; pressing the track centers it on the cursor.
+    let bar = if app.mem.popup.is_none() { thumb(app.content_h, h, app.scroll) } else { None };
+    let over_bar = bar.is_some() && Rect::new(w - SCROLLBAR_HIT_W, 0.0, SCROLLBAR_HIT_W, h).contains(app.input.mouse);
+    if app.input.pressed && over_bar {
+        let (ty, bh) = bar.unwrap();
+        let my = app.input.mouse.1;
+        app.drag = Some(if my >= ty && my < ty + bh { my - ty } else { bh / 2.0 });
+    }
+    if let (Some(grab), Some((_, bh))) = (app.drag, bar) {
+        let max_scroll = app.content_h - h;
+        let s = ((app.input.mouse.1 - grab) / (h - bh).max(1.0)).clamp(0.0, 1.0) * max_scroll;
+        app.scroll = s;
+        app.scroll_target = s;
+    }
+    if !app.input.down || bar.is_none() {
+        app.drag = None;
+    }
     // Smooth scrolling.
     if app.input.wheel != 0.0 && app.mem.popup.is_none() {
         app.scroll_target -= app.input.wheel * 1.2;
@@ -668,7 +700,9 @@ fn frame(app: &mut App, w: f32, h: f32, dpi: f32) -> Vec<Action> {
     }
     g.begin();
     g.clear(theme::BG);
-    let blocked = app.mem.popup_rect.is_some_and(|r| r.contains(app.input.mouse));
+    // Page widgets ignore the mouse while it's on the scrollbar or dragging it.
+    let blocked = app.mem.popup_rect.is_some_and(|r| r.contains(app.input.mouse)) || over_bar || app.drag.is_some();
+    let bar_alpha = if app.drag.is_some() { 0.32 } else if over_bar { 0.22 } else { 0.14 };
     app.mem.hand = false;
     app.mem.ibeam = false;
     let t = app.created.elapsed().as_secs_f32();
@@ -713,11 +747,8 @@ fn frame(app: &mut App, w: f32, h: f32, dpi: f32) -> Vec<Action> {
         content_h = end_y - top;
         ui.g.pop_clip();
         // Scroll indicator.
-        if content_h > h + 1.0 {
-            let frac = h / content_h;
-            let bar_h = (h * frac).max(40.0);
-            let y = (app.scroll / (content_h - h)) * (h - bar_h);
-            ui.g.fill(Rect::new(w - 7.0, y + 4.0, 4.0, bar_h - 8.0), 2.0, Color::white(0.14));
+        if let Some((y, bar_h)) = thumb(content_h, h, app.scroll) {
+            ui.g.fill(Rect::new(w - 7.0, y + 4.0, 4.0, bar_h - 8.0), 2.0, Color::white(bar_alpha));
         }
         ui.clip = Rect::new(0.0, 0.0, w, h);
         ui.blocked = false;
@@ -742,6 +773,7 @@ fn frame(app: &mut App, w: f32, h: f32, dpi: f32) -> Vec<Action> {
             app.page = p;
             app.scroll = 0.0;
             app.scroll_target = 0.0;
+            app.drag = None;
             app.mem.popup = None;
             app.mem.focus = 0;
             actions.push(Action::ReloadStats);
