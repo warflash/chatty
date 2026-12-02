@@ -1,8 +1,7 @@
 //! `config.toml`: next to the exe if present there, else `%APPDATA%\chatty`
 //! (macOS: `~/Library/Application Support/chatty`).
-//! Reloaded on change. There is no settings UI; the tray menu edits the few
-//! keys it switches (model, language, cleanup) in place with `toml_edit`, so
-//! comments survive.
+//! Reloaded on change. The settings page and the tray menu edit keys in
+//! place with `toml_edit`, so comments survive.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -95,9 +94,13 @@ impl Default for Cleanup {
 pub struct Config {
     /// Input device name as the OS shows it; empty = system default.
     pub microphone: String,
-    /// macOS only: "ctrl+numpad_divide", "right_option", "right_command" or
-    /// "fn". Windows always uses Ctrl+Numpad /.
+    /// The dictation shortcut (`trigger::Trigger::parse`): a chord such as
+    /// "ctrl+space" or "ctrl+numpad_divide", or a right-side modifier alone
+    /// ("right_ctrl", "right_alt"; macOS also "fn").
     pub trigger: String,
+    /// "hold": record while the trigger is held, a short tap presses Enter.
+    /// "toggle": press once to start, again to stop and paste.
+    pub trigger_mode: String,
     pub hold_threshold_ms: u64,
     /// Speech model id from `models::ASR`.
     pub model: String,
@@ -152,7 +155,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             microphone: String::new(),
-            trigger: "ctrl+numpad_divide".into(),
+            trigger: crate::trigger::DEFAULT.into(),
+            trigger_mode: "hold".into(),
             hold_threshold_ms: 300,
             model: "parakeet-unified-en-0.6b".into(),
             language: "auto".into(),
@@ -235,8 +239,15 @@ fn template(seed: &HandySeed) -> String {
 
 # Input device name as {os} shows it ("" = system default).
 microphone = {mic}
-{trigger}
-# Hold the trigger this long to record; a shorter tap presses Enter.
+
+# The dictation shortcut (record a new one in Settings): a chord such as
+# "ctrl+space", "ctrl+shift+f9" or "ctrl+numpad_divide", or a right-side
+# modifier alone: "right_ctrl", "right_shift", {solo}.
+trigger = "{trigger}"
+# "hold": record while held, a short tap presses Enter.
+# "toggle": press once to start, again to stop and paste.
+trigger_mode = "hold"
+# Hold mode: hold the trigger this long to record; a shorter tap presses Enter.
 hold_threshold_ms = {hold}
 
 # Speech model (switch from the tray): parakeet-unified-en-0.6b,
@@ -324,12 +335,11 @@ gpu_layers = 99
         os = crate::platform::OS_NAME,
         gpu = crate::platform::GPU_BACKEND,
         font = crate::platform::DEFAULT_FONT,
-        trigger = if cfg!(target_os = "macos") {
-            "\n# What you hold to dictate: \"ctrl+numpad_divide\" (Control + keypad /, or a\n\
-             # mouse button mapped to it), \"right_option\", \"right_command\" or \"fn\".\n\
-             trigger = \"ctrl+numpad_divide\"\n"
+        trigger = d.trigger,
+        solo = if cfg!(target_os = "macos") {
+            "\"right_option\", \"right_command\" or \"fn\""
         } else {
-            ""
+            "\"right_alt\" or \"right_win\""
         },
         hold = seed.hold_threshold.unwrap_or(d.hold_threshold_ms),
         model = d.model,
@@ -602,6 +612,8 @@ mod tests {
         assert_eq!(c.paste_delay_before_ms, 60);
         assert_eq!(c.filler_words.by_lang["de"], vec!["äh", "ähm", "öhm", "hm"]);
         assert!(!c.cleanup.enabled);
+        assert_eq!(c.trigger, "ctrl+space");
+        assert_eq!(c.trigger_mode, "hold");
     }
 
     #[test]

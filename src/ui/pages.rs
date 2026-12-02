@@ -141,7 +141,7 @@ fn tiles(ui: &mut Ui, c: &mut Col, items: &[(&str, String, String, Option<Color>
 
 fn overview(ui: &mut Ui, c: &mut Col, st: &mut PageState, nav: &mut Option<Page>) {
     let cfg = cfg();
-    header(ui, c, "Overview", crate::platform::trigger_hint(&cfg.trigger));
+    header(ui, c, "Overview", &crate::platform::trigger_hint(&cfg.trigger, &cfg.trigger_mode));
     let s = status::get();
     let (color, word) = super::phase_style(s.phase);
 
@@ -192,7 +192,8 @@ fn overview(ui: &mut Ui, c: &mut Col, st: &mut PageState, nav: &mut Option<Page>
     let cy_chips = hero.y + 92.0;
     chips_x += ui.chip(&lang, chips_x, cy_chips, theme::ACCENT) + 8.0;
     chips_x += ui.chip(if cfg.cleanup.enabled { "Cleanup on" } else { "Cleanup off" }, chips_x, cy_chips, if cfg.cleanup.enabled { theme::GREEN } else { theme::TEXT2 }) + 8.0;
-    chips_x += ui.chip(&format!("Hold {} ms", cfg.hold_threshold_ms), chips_x, cy_chips, theme::TEXT2) + 8.0;
+    let mode = if cfg.trigger_mode == "toggle" { "Toggle".to_string() } else { format!("Hold {} ms", cfg.hold_threshold_ms) };
+    chips_x += ui.chip(&mode, chips_x, cy_chips, theme::TEXT2) + 8.0;
     let low_load = cfg.decode == "stream" && models::asr(&cfg.model).is_some_and(|m| m.is_streaming());
     ui.chip(if low_load { "Low-load mode" } else { "Full context" }, chips_x, cy_chips, theme::TEXT2);
     if live {
@@ -250,7 +251,7 @@ fn overview(ui: &mut Ui, c: &mut Col, st: &mut PageState, nav: &mut Option<Page>
     if recent.is_empty() {
         let r = c.take(64.0);
         ui.card(r);
-        ui.g.label("Nothing yet. Hold the trigger and speak.", Font::text(13.0), r.inset(16.0, 0.0), theme::TEXT2, Align::Left);
+        ui.g.label("Nothing yet. Press the shortcut and speak.", Font::text(13.0), r.inset(16.0, 0.0), theme::TEXT2, Align::Left);
     }
     if !recent.is_empty() {
         // One card, rows separated by hairlines.
@@ -994,11 +995,81 @@ fn stepper_row(ui: &mut Ui, c: &mut Col, title: &str, desc: &str, key: &str, val
     }
 }
 
+/// Shortcut recorder, Hold/Toggle and (hold mode) the hold threshold.
+fn shortcut_rows(ui: &mut Ui, c: &mut Col, cfg: &crate::config::Config) {
+    use crate::coordinator::Mode;
+    use crate::trigger::{self, Capture};
+    let capture = trigger::capture_take();
+    if let Capture::Done(spec) = &capture {
+        set(ui, "trigger", spec.clone());
+    }
+    let enter = if cfg!(windows) { "Enter" } else { "Return" };
+    let (desc, tint) = match &capture {
+        Capture::Waiting { note: Some(n), .. } => (n.to_string(), theme::AMBER),
+        Capture::Waiting { .. } => ("Press the new shortcut, or a right-side modifier alone. Escape cancels.".to_string(), theme::ACCENT),
+        // Pressed alone, fn also runs the system's Globe-key action (emoji
+        // picker, input source switch), which the tap cannot suppress.
+        _ if cfg!(target_os = "macos") && cfg.trigger == "fn" => {
+            ("In System Settings › Keyboard, set \u{201C}Press Globe key to\u{201D} to Do Nothing".to_string(), theme::AMBER)
+        }
+        _ => ("Starts dictation in any app. Click to record a new one.".to_string(), theme::TEXT3),
+    };
+    let recording = matches!(capture, Capture::Waiting { .. });
+    let r = row_tinted(ui, c, "Shortcut", &desc, 280.0, tint);
+    let label = match &capture {
+        Capture::Waiting { held, .. } if !held.is_empty() => format!("{held} + \u{2026}"),
+        Capture::Waiting { .. } => "Press keys\u{2026}".to_string(),
+        _ => trigger::label(&cfg.trigger),
+    };
+    let is_default = trigger::Trigger::from_config(&cfg.trigger).spec() == trigger::DEFAULT;
+    let reset_w = if is_default || recording { 0.0 } else { 40.0 };
+    let br = Rect::new(r.x + reset_w, r.y, r.w - reset_w, r.h);
+    let kind = if recording { Kind::Primary } else { Kind::Secondary };
+    if ui.button("set/trigger", &label, Some(icon::KEYBOARD), kind, br) {
+        if recording {
+            trigger::capture_cancel();
+        } else {
+            trigger::capture_begin();
+        }
+    }
+    if reset_w > 0.0 && ui.button("set/trigger/reset", "", Some(icon::REFRESH), Kind::Subtle, Rect::new(r.x, r.y, 32.0, r.h)) {
+        set(ui, "trigger", trigger::DEFAULT);
+    }
+    if recording {
+        // Poll the recorder every frame.
+        ui.animate = true;
+    }
+
+    let toggle = Mode::from_config(&cfg.trigger_mode) == Mode::Toggle;
+    let desc = if toggle {
+        "Press once to start, again to stop and paste".to_string()
+    } else {
+        format!("Hold while you speak, release to paste; a short tap presses {enter}")
+    };
+    let r = row(ui, c, "Mode", &desc, 220.0);
+    if let Some(i) = ui.segmented("set/trigger_mode", &["Hold", "Toggle"], toggle as usize, r) {
+        set(ui, "trigger_mode", if i == 1 { "toggle" } else { "hold" });
+    }
+    if !toggle {
+        stepper_row(
+            ui,
+            c,
+            "Hold threshold",
+            &format!("Hold at least this long to record; shorter taps press {enter}"),
+            "hold_threshold_ms",
+            cfg.hold_threshold_ms as i64,
+            format!("{} ms", cfg.hold_threshold_ms),
+            &(150..=800).step_by(25).collect::<Vec<i64>>(),
+        );
+    }
+}
+
 fn settings(ui: &mut Ui, c: &mut Col, st: &mut PageState) {
     let cfg = cfg();
     header(ui, c, "Settings", "Changes save to config.toml and apply immediately.");
 
     section(ui, c, "Dictation");
+    shortcut_rows(ui, c, &cfg);
     let r = row(ui, c, "Microphone", "Input device for dictation", 320.0);
     let mut options = vec!["System default".to_string()];
     options.extend(st.devices.iter().cloned());
@@ -1009,32 +1080,6 @@ fn settings(ui: &mut Ui, c: &mut Col, st: &mut PageState) {
     if let Some(i) = ui.select("set/mic", &options, selected, true, r) {
         set(ui, "microphone", if i == 0 { String::new() } else { options[i].clone() });
     }
-    if cfg!(target_os = "macos") {
-        // Pressed alone, fn also runs the system's Globe-key action (emoji
-        // picker, input source switch), which the tap cannot suppress.
-        let hint = if cfg.trigger == "fn" {
-            "In System Settings › Keyboard, set \"Press Globe key to\" to Do Nothing"
-        } else {
-            "What you hold to dictate"
-        };
-        let r = row(ui, c, "Trigger", hint, 300.0);
-        let triggers = ["ctrl+numpad_divide", "right_option", "right_command", "fn"];
-        let labels: Vec<String> = ["Control + keypad /", "Right Option", "Right Command", "fn (Globe)"].map(String::from).to_vec();
-        let ti = triggers.iter().position(|t| *t == cfg.trigger).unwrap_or(0);
-        if let Some(i) = ui.select("set/trigger", &labels, ti, false, r) {
-            set(ui, "trigger", triggers[i]);
-        }
-    }
-    stepper_row(
-        ui,
-        c,
-        "Hold threshold",
-        "Hold at least this long to record; shorter taps press Enter",
-        "hold_threshold_ms",
-        cfg.hold_threshold_ms as i64,
-        format!("{} ms", cfg.hold_threshold_ms),
-        &(150..=800).step_by(25).collect::<Vec<i64>>(),
-    );
     let r = row(ui, c, "Language", "Auto-detects on multilingual models", 300.0);
     let langs = ["auto", "en", "de"];
     let li = langs.iter().position(|l| *l == cfg.language).unwrap_or(0);

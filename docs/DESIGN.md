@@ -1,7 +1,9 @@
 # chatty design note
 
-One Rust process, tray only (menu bar on macOS; see "macOS" at the end). Hold Ctrl+Numpad / (sent by the mouse) to
-dictate; release to paste; tap to press Enter.
+One Rust process, tray only (menu bar on macOS; see "macOS" at the end). Hold the shortcut (Ctrl+Space by
+default, any chord or a right-side modifier alone; `trigger.rs`) to dictate;
+release to paste; tap to press Enter. Toggle mode: press to start, press
+again to paste.
 
 ## Crates
 
@@ -72,6 +74,13 @@ through.
 * key-up before the deadline → `Submit` (Enter);
 * key-up while recording → `Processing` (`Stop`);
 * Escape while armed/recording → cancel (Escape is swallowed only then).
+* `Abort` (a modifier-only trigger became part of a chord) → like Escape.
+
+Toggle mode (`trigger_mode = "toggle"`) has no deadline: key-down arms,
+key-up starts recording with the audio since key-down, the next
+press-and-release stops. Acting on key-ups lets `Abort` undo a press before
+anything happens; it never cancels a running recording. A press while
+`Processing` starts the next recording when the pipeline drains.
 
 While `Processing`, one press is remembered with its real key-down time
 (from Handy 6b217ab6): a tap becomes an Enter after the pipeline drains; a
@@ -83,7 +92,14 @@ only after Ctrl+V was sent **and** the clipboard restored, unlike Handy's
 No release grace window: Windows repeats key-downs only, so a grace window
 would only add latency. Key repeats are dropped in the hook; a 30 ms press
 debounce covers switch bounce. Before Ctrl+V or Enter the executor waits
-until Ctrl and the trigger are physically up.
+until the trigger's modifiers and key are physically up. Chords with Alt or
+Win send an unassigned key (0xE8) when swallowed, so releasing the modifier
+doesn't open the menu bar or the Start menu.
+
+The settings page records a new shortcut through the same hook: while
+`trigger::CAPTURING` is set, non-modifier keys are swallowed and the first
+chord (or a right-side modifier pressed and released alone) is written to
+`trigger`. Escape cancels; it gives up after 15 s or when the page changes.
 
 ## Pipeline
 
@@ -183,7 +199,7 @@ Debug builds and builds run from a `target` folder never update.
   from the start of each recording).
 * `CHATTY_ACCEPT_INJECTED=1` lets synthesized trigger keys through the hook
   (chatty's own Ctrl+V/Enter are tagged and still ignored).
-* `scripts/e2e.ps1 -HoldMs N [-Escape]` sends Ctrl+Numpad / like the mouse,
+* `scripts/e2e.ps1 -HoldMs N [-Escape]` sends Ctrl+Space like a keyboard,
   including key repeats.
 * `chatty --bench <wav> [models]` and `--bench-cleanup <text> [model]`
   print per-stage timings.

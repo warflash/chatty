@@ -24,12 +24,12 @@ Download the zip from [Releases](https://github.com/warflash/chatty/releases), u
 
 | Input | Action |
 |---|---|
-| **Hold** Ctrl + Numpad / | Record, live text in the overlay |
+| **Hold** Ctrl + Space | Record, live text in the overlay |
 | **Release** | Paste into the focused field |
 | **Tap** | Press Enter |
 | **Escape** while recording | Cancel |
 
-Map a spare mouse button to Ctrl + Numpad / for one-handed dictation. Right-click the tray icon for a panel with the last transcript (click it to copy), model, language, overlay and LLM cleanup switches; left-click opens the window with history and statistics. Settings live in `config.toml` (next to the exe, or `%APPDATA%\chatty`).
+Settings › Dictation records a different shortcut (any chord, or a right-side modifier such as Right Ctrl held alone) and switches between **Hold** (above) and **Toggle**: press once to start, again to stop and paste. Map a spare mouse button to the shortcut for one-handed dictation. Right-click the tray icon for a panel with the last transcript (click it to copy), model, language, overlay and LLM cleanup switches; left-click opens the window with history and statistics. Settings live in `config.toml` (next to the exe, or `%APPDATA%\chatty`).
 
 Updates come from GitHub Releases: when a newer one is out, the window's sidebar offers to install it (Settings › Updates picks Stable, Beta or Off).
 
@@ -39,7 +39,7 @@ Seven speech models are available, three of them streaming, covering up to 32 la
 
 Apple Silicon, macOS 13.3 or later. Download `chatty-<version>-macos-arm64.zip` from Releases, unzip, move `chatty.app` to Applications and open it. The same app, with Mac conventions:
 
-* **Hold** the trigger: Control + keypad / by default (the same chord as on Windows, so a mouse button mapped to it works), or the right Option key, the right Command key or fn (Globe; set System Settings › Keyboard › "Press Globe key to" to Do Nothing, or it also opens the emoji picker): `trigger` in config.toml, or Settings › Trigger. Release pastes with ⌘V; a tap presses Return; Escape cancels. With a modifier trigger, pressing any other key while it is held makes it a normal modifier again (Option+L still types @).
+* **Hold** the shortcut: Control + Space by default; Settings › Dictation records another chord, or the right Option, Command, Control or Shift key or fn (Globe; set System Settings › Keyboard › "Press Globe key to" to Do Nothing, or it also opens the emoji picker) held alone. Release pastes with ⌘V; a tap presses Return; Escape cancels. Toggle mode works as on Windows. With a modifier trigger, pressing any other key while it is held makes it a normal modifier again (Option+L still types @).
 * chatty lives in the menu bar (no Dock icon until its window is open). Its menu shows the last transcript (click it to copy), model, language, overlay and cleanup switches.
 * On first start macOS asks for **Accessibility** (to see the trigger, paste and check the focused field) and **Microphone** access. Grant both in System Settings › Privacy & Security; the menu bar menu offers a shortcut while Accessibility is missing. The app is ad-hoc signed, so macOS may ask for Accessibility again after an update.
 * Speech and cleanup run on the GPU through Metal (`backend = "metal"` or `"auto"`).

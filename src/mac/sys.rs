@@ -200,8 +200,14 @@ pub const kCGEventFlagMaskAlternate: u64 = 0x0008_0000;
 pub const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
 pub const kCGEventFlagMaskSecondaryFn: u64 = 0x0080_0000;
 /// Device-dependent modifier bits (IOKit's NX_DEVICE*KEYMASK).
+pub const NX_DEVICELCTLKEYMASK: u64 = 0x01;
+pub const NX_DEVICELSHIFTKEYMASK: u64 = 0x02;
+pub const NX_DEVICERSHIFTKEYMASK: u64 = 0x04;
+pub const NX_DEVICELCMDKEYMASK: u64 = 0x08;
 pub const NX_DEVICERCMDKEYMASK: u64 = 0x10;
+pub const NX_DEVICELALTKEYMASK: u64 = 0x20;
 pub const NX_DEVICERALTKEYMASK: u64 = 0x40;
+pub const NX_DEVICERCTLKEYMASK: u64 = 0x2000;
 
 pub type CGEventTapCallBack = unsafe extern "C" fn(proxy: *mut c_void, ty: u32, event: CGEventRef, user: *mut c_void) -> CGEventRef;
 
