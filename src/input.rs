@@ -46,6 +46,15 @@ pub fn enter() -> Result<(), String> {
     send(&[key(VK_RETURN, false), key(VK_RETURN, true)])
 }
 
+/// Taps an unassigned key (0xE8) so that releasing Alt or Win after a
+/// swallowed trigger key doesn't open the menu bar or the Start menu.
+pub fn mask_menu() {
+    let vk = VIRTUAL_KEY(0xE8);
+    if let Err(e) = send(&[key(vk, false), key(vk, true)]) {
+        log::debug!("menu mask: {e}");
+    }
+}
+
 /// Waits until neither Ctrl nor the trigger key is physically down, so a
 /// synthesized Ctrl+V or Enter never combines with the trigger's modifiers.
 /// Returns how long it waited; gives up after `limit`.

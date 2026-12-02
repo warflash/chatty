@@ -717,6 +717,8 @@ fn frame(app: &mut App, w: f32, h: f32, dpi: f32) -> Vec<Action> {
     }
     if let Some(p) = nav_to {
         if p != app.page {
+            // A shortcut recording never outlives its page.
+            crate::trigger::capture_cancel();
             app.page = p;
             app.scroll = 0.0;
             app.scroll_target = 0.0;

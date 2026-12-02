@@ -28,15 +28,13 @@ mod imp {
 pub use imp::*;
 
 /// How to start a dictation, for the Overview page.
-pub fn trigger_hint(trigger: &str) -> &'static str {
-    if cfg!(windows) {
-        return "Hold Ctrl + Numpad / to dictate into any window. A short tap presses Enter; Escape cancels.";
-    }
-    match trigger {
-        "right_option" => "Hold the right Option key to dictate into any app. A short tap presses Return; Escape cancels.",
-        "right_command" => "Hold the right Command key to dictate into any app. A short tap presses Return; Escape cancels.",
-        "fn" => "Hold the fn (Globe) key to dictate into any app. A short tap presses Return; Escape cancels.",
-        _ => "Hold Control + keypad / to dictate into any app. A short tap presses Return; Escape cancels.",
+pub fn trigger_hint(trigger: &str, mode: &str) -> String {
+    let key = crate::trigger::label(trigger);
+    let (target, enter) = if cfg!(windows) { ("window", "Enter") } else { ("app", "Return") };
+    if crate::coordinator::Mode::from_config(mode) == crate::coordinator::Mode::Toggle {
+        format!("Press {key} to dictate into any {target}, and again to paste. Escape cancels.")
+    } else {
+        format!("Hold {key} to dictate into any {target}. A short tap presses {enter}; Escape cancels.")
     }
 }
 

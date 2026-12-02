@@ -30,6 +30,7 @@ mod status;
 mod text;
 #[cfg_attr(target_os = "macos", path = "mac/tray.rs")]
 mod tray;
+mod trigger;
 mod ui;
 mod update;
 mod wav;
@@ -39,7 +40,7 @@ mod win;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use coordinator::{Effect, Input, Machine};
+use coordinator::{Effect, Input, Machine, Mode};
 use hook::KeyEvent;
 use tray::TrayState;
 
@@ -51,7 +52,8 @@ use mac as os;
 /// The coordinator thread: feeds key events to the state machine and
 /// executes its effects. Never blocks on the pipeline.
 fn coordinate(rx: Receiver<KeyEvent>, engine: engine::Handle, cfg: config::Shared, stats: stats::Writer) {
-    let mut m = Machine::new(Duration::from_millis(cfg.get().hold_threshold_ms));
+    let c = cfg.get();
+    let mut m = Machine::new(Duration::from_millis(c.hold_threshold_ms), Mode::from_config(&c.trigger_mode));
     loop {
         let event = match m.next_deadline() {
             Some(deadline) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -64,7 +66,9 @@ fn coordinate(rx: Receiver<KeyEvent>, engine: engine::Handle, cfg: config::Share
                 Err(_) => return,
             },
         };
-        m.threshold = Duration::from_millis(cfg.get().hold_threshold_ms);
+        let c = cfg.get();
+        m.threshold = Duration::from_millis(c.hold_threshold_ms);
+        m.mode = Mode::from_config(&c.trigger_mode);
         let effect = match event {
             Some(e) => {
                 log::debug!("input {:?} (+{:?} queued)", e.input, e.at.elapsed());

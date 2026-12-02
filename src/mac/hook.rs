@@ -1,30 +1,33 @@
 //! Quartz event tap on its own thread, the macOS counterpart of the
 //! `WH_KEYBOARD_LL` hook. The callback only classifies the key, flips an
-//! atomic, enqueues an event and returns. The trigger and, while recording,
-//! Escape are swallowed so apps never see them. Events chatty posts itself
-//! carry a tag in `kCGEventSourceUserData` and pass untouched. (Keys other
+//! atomic, enqueues an event and returns. Events chatty posts itself carry
+//! a tag in `kCGEventSourceUserData` and pass untouched. (Keys other
 //! processes synthesize count as real, so `CHATTY_ACCEPT_INJECTED` is not
 //! needed here.)
 //!
-//! Triggers (`trigger` in config.toml):
-//! * `ctrl+numpad_divide` (default): Control + keypad /, the same chord as on
-//!   Windows (a mouse button mapped to it works too). Swallowed.
-//! * `right_option`, `right_command`, `fn`: hold a modifier alone. Modifier
-//!   changes are never swallowed; pressing any other key while it is held
-//!   makes it a normal modifier again (Escape to the state machine, so a
-//!   chord like Option+L never presses Enter or records).
+//! The trigger (`trigger::Trigger`, `trigger` in config.toml) is a chord,
+//! whose main key is swallowed so apps never see it, or a right-side
+//! modifier (or fn) held alone. Modifier changes are never swallowed;
+//! pressing any other key while a modifier trigger is held makes it a
+//! normal modifier again (`Input::Abort`, so a chord like Option+L never
+//! presses Return or records). While recording, Escape is swallowed too.
+//!
+//! While the settings page records a new shortcut, every non-modifier key
+//! is swallowed and the first acceptable chord (or a right-side modifier
+//! pressed and released alone) becomes the trigger.
 //!
 //! Needs Accessibility access; until it is granted the tap cannot be created
 //! and the thread retries every two seconds.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use crate::mac::sys::*;
 use crate::coordinator::Input;
+use crate::mac::sys::*;
+use crate::trigger::{self, ALT, CTRL, META, SHIFT, Solo, Trigger};
 
 #[derive(Debug, Clone, Copy)]
 pub struct KeyEvent {
@@ -35,43 +38,46 @@ pub struct KeyEvent {
 /// Tag in `kCGEventSourceUserData` on keys chatty posts.
 pub const OUR_INPUT: i64 = 0x6368_6174; // "chat"
 
-const KEY_KEYPAD_DIVIDE: i64 = 0x4B;
 const KEY_ESCAPE: i64 = 0x35;
-const KEY_RIGHT_COMMAND: i64 = 0x36;
-const KEY_RIGHT_OPTION: i64 = 0x3D;
-const KEY_FN: i64 = 0x3F;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum Trigger {
-    CtrlKeypadDivide = 0,
-    RightOption = 1,
-    RightCommand = 2,
-    Fn = 3,
+/// Modifier keys: (keycode, flag bit while down, logical modifier, solo trigger).
+const MODIFIERS: [(i64, u64, u8, Option<Solo>); 9] = [
+    (0x3B, NX_DEVICELCTLKEYMASK, CTRL, None),
+    (0x3E, NX_DEVICERCTLKEYMASK, CTRL, Some(Solo::RightCtrl)),
+    (0x38, NX_DEVICELSHIFTKEYMASK, SHIFT, None),
+    (0x3C, NX_DEVICERSHIFTKEYMASK, SHIFT, Some(Solo::RightShift)),
+    (0x3A, NX_DEVICELALTKEYMASK, ALT, None),
+    (0x3D, NX_DEVICERALTKEYMASK, ALT, Some(Solo::RightAlt)),
+    (0x37, NX_DEVICELCMDKEYMASK, META, None),
+    (0x36, NX_DEVICERCMDKEYMASK, META, Some(Solo::RightMeta)),
+    (0x3F, kCGEventFlagMaskSecondaryFn, 0, Some(Solo::Fn)),
+];
+
+fn modifier_index(key: i64) -> Option<usize> {
+    MODIFIERS.iter().position(|m| m.0 == key)
 }
 
-impl Trigger {
-    fn from_u8(v: u8) -> Trigger {
-        match v {
-            1 => Trigger::RightOption,
-            2 => Trigger::RightCommand,
-            3 => Trigger::Fn,
-            _ => Trigger::CtrlKeypadDivide,
+/// The four chord modifiers in an event's flags.
+fn logical(flags: u64) -> u8 {
+    let mut m = 0;
+    for (mask, bit) in [
+        (kCGEventFlagMaskControl, CTRL),
+        (kCGEventFlagMaskShift, SHIFT),
+        (kCGEventFlagMaskAlternate, ALT),
+        (kCGEventFlagMaskCommand, META),
+    ] {
+        if flags & mask != 0 {
+            m |= bit;
         }
     }
-
-    /// The modifier key and its flag bit, for modifier-only triggers.
-    fn modifier(self) -> Option<(i64, u64)> {
-        match self {
-            Trigger::RightOption => Some((KEY_RIGHT_OPTION, NX_DEVICERALTKEYMASK)),
-            Trigger::RightCommand => Some((KEY_RIGHT_COMMAND, NX_DEVICERCMDKEYMASK)),
-            Trigger::Fn => Some((KEY_FN, kCGEventFlagMaskSecondaryFn)),
-            Trigger::CtrlKeypadDivide => None,
-        }
-    }
+    m
 }
 
-static TRIGGER_KIND: AtomicU8 = AtomicU8::new(0);
+/// The trigger, packed: bit 31 = solo (low bits: index into `MODIFIERS`),
+/// else bits 16..24 = modifiers, low 16 bits = the key's keycode.
+static SPEC: AtomicU32 = AtomicU32::new(0);
+const SOLO_FLAG: u32 = 1 << 31;
+
 static TRIGGER: AtomicBool = AtomicBool::new(false);
 /// A modifier trigger turned into a plain modifier by another key.
 static ABORTED: AtomicBool = AtomicBool::new(false);
@@ -80,26 +86,31 @@ static ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);
 pub static ESCAPE_WANTED: AtomicBool = AtomicBool::new(false);
 static TX: OnceLock<Sender<KeyEvent>> = OnceLock::new();
 
+// Shortcut recorder state (tap thread only).
+static CAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Modifiers (bits by `MODIFIERS` index) pressed since all were last up.
+static CAP_SEEN: AtomicU16 = AtomicU16::new(0);
+/// A non-modifier key was pressed since all modifiers were last up.
+static CAP_KEY: AtomicBool = AtomicBool::new(false);
+/// The recorded key, whose key-up is swallowed after recording ends.
+static CAP_SWALLOW_UP: AtomicI64 = AtomicI64::new(-1);
+
 struct Tap(CFMachPortRef);
 // SAFETY: the mach port is only re-enabled, which CoreGraphics allows from the callback thread.
 unsafe impl Send for Tap {}
 unsafe impl Sync for Tap {}
 static TAP: OnceLock<Tap> = OnceLock::new();
 
+/// Applies the `trigger` config value.
 pub fn set_trigger(spec: &str) {
-    let t = match spec {
-        "right_option" => Trigger::RightOption,
-        "right_command" => Trigger::RightCommand,
-        "fn" => Trigger::Fn,
-        "ctrl+numpad_divide" | "" => Trigger::CtrlKeypadDivide,
-        other => {
-            log::warn!("unknown trigger {other:?}; using ctrl+numpad_divide");
-            Trigger::CtrlKeypadDivide
-        }
+    let t = Trigger::from_config(spec);
+    let packed = match t {
+        Trigger::Solo(s) => SOLO_FLAG | MODIFIERS.iter().position(|m| m.3 == Some(s)).unwrap_or(0) as u32,
+        Trigger::Chord { mods, key } => ((mods as u32) << 16) | key.mac as u32,
     };
-    let old = TRIGGER_KIND.swap(t as u8, Ordering::Relaxed);
-    if old != t as u8 {
-        log::info!("trigger: {t:?}");
+    if SPEC.swap(packed, Ordering::Relaxed) != packed {
+        log::info!("trigger: {}", t.label());
+        ABORTED.store(false, Ordering::Relaxed);
         if TRIGGER.swap(false, Ordering::Relaxed) {
             send(Input::Release);
         }
@@ -109,15 +120,16 @@ pub fn set_trigger(spec: &str) {
 /// True while any trigger key is physically down.
 pub fn trigger_keys_down() -> bool {
     let flags = unsafe { CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) };
-    match Trigger::from_u8(TRIGGER_KIND.load(Ordering::Relaxed)).modifier() {
-        Some((_, bit)) => flags & bit != 0,
-        // The physical key state, not just our flag: a missed key-up must
-        // not block pasting forever.
-        None => {
-            flags & kCGEventFlagMaskControl != 0
-                || unsafe { CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_KEYPAD_DIVIDE as u16) }
-        }
+    let spec = SPEC.load(Ordering::Relaxed);
+    if spec & SOLO_FLAG != 0 {
+        let (_, bit, _, _) = MODIFIERS[(spec & 0xFF) as usize % MODIFIERS.len()];
+        return flags & bit != 0;
     }
+    // The physical key state, not just our flag: a missed key-up must not
+    // block pasting forever.
+    let mods = (spec >> 16) as u8;
+    logical(flags) & mods != 0
+        || unsafe { CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, spec as u16) }
 }
 
 fn send(input: Input) {
@@ -140,19 +152,28 @@ unsafe extern "C" fn callback(_proxy: *mut c_void, ty: u32, event: CGEventRef, _
     }
     let key = unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) };
     let flags = unsafe { CGEventGetFlags(event) };
-    let trigger = Trigger::from_u8(TRIGGER_KIND.load(Ordering::Relaxed));
     let swallow = std::ptr::null_mut();
+    let capturing = trigger::capturing();
+    if !capturing {
+        CAP_ACTIVE.store(false, Ordering::Relaxed);
+    }
 
     if ty == kCGEventFlagsChanged {
-        if let Some((code, bit)) = trigger.modifier()
-            && key == code
-        {
-            let down = flags & bit != 0;
-            if down && !TRIGGER.swap(true, Ordering::Relaxed) {
-                ABORTED.store(false, Ordering::Relaxed);
-                send(Input::Press);
-            } else if !down && TRIGGER.swap(false, Ordering::Relaxed) && !ABORTED.swap(false, Ordering::Relaxed) {
-                send(Input::Release);
+        if capturing {
+            capture_flags(key, flags);
+            return event;
+        }
+        let spec = SPEC.load(Ordering::Relaxed);
+        if spec & SOLO_FLAG != 0 {
+            let (code, bit, _, _) = MODIFIERS[(spec & 0xFF) as usize % MODIFIERS.len()];
+            if key == code {
+                let down = flags & bit != 0;
+                if down && !TRIGGER.swap(true, Ordering::Relaxed) {
+                    ABORTED.store(false, Ordering::Relaxed);
+                    send(Input::Press);
+                } else if !down && TRIGGER.swap(false, Ordering::Relaxed) && !ABORTED.swap(false, Ordering::Relaxed) {
+                    send(Input::Release);
+                }
             }
         }
         return event;
@@ -161,6 +182,16 @@ unsafe extern "C" fn callback(_proxy: *mut c_void, ty: u32, event: CGEventRef, _
     let down = ty == kCGEventKeyDown;
     let up = ty == kCGEventKeyUp;
     let repeat = unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) } != 0;
+
+    if capturing {
+        if down && !repeat {
+            capture_key(key, flags);
+        }
+        return swallow;
+    }
+    if up && CAP_SWALLOW_UP.compare_exchange(key, -1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        return swallow;
+    }
 
     if key == KEY_ESCAPE {
         if down {
@@ -178,30 +209,73 @@ unsafe extern "C" fn callback(_proxy: *mut c_void, ty: u32, event: CGEventRef, _
         return event;
     }
 
-    match trigger.modifier() {
-        None if key == KEY_KEYPAD_DIVIDE => {
-            if down {
-                if TRIGGER.load(Ordering::Relaxed) || repeat {
-                    return swallow; // key repeat
-                }
-                if flags & kCGEventFlagMaskControl != 0 {
-                    TRIGGER.store(true, Ordering::Relaxed);
-                    send(Input::Press);
-                    return swallow;
-                }
-            } else if up && TRIGGER.swap(false, Ordering::Relaxed) {
-                send(Input::Release);
-                return swallow;
-            }
+    let spec = SPEC.load(Ordering::Relaxed);
+    if spec & SOLO_FLAG != 0 {
+        // A chord (Option+L, ⌘C): the modifier is just a modifier.
+        if down && TRIGGER.load(Ordering::Relaxed) && !ABORTED.swap(true, Ordering::Relaxed) {
+            send(Input::Abort);
         }
-        Some(_) if down && TRIGGER.load(Ordering::Relaxed) && !ABORTED.load(Ordering::Relaxed) => {
-            // A chord (Option+L, ⌘C): the modifier is just a modifier.
-            ABORTED.store(true, Ordering::Relaxed);
-            send(Input::Escape);
+        return event;
+    }
+
+    if key != (spec & 0xFFFF) as i64 {
+        return event;
+    }
+    if down {
+        if TRIGGER.load(Ordering::Relaxed) || repeat {
+            return swallow; // key repeat
         }
-        _ => {}
+        if logical(flags) == (spec >> 16) as u8 {
+            TRIGGER.store(true, Ordering::Relaxed);
+            send(Input::Press);
+            return swallow;
+        }
+    } else if up && TRIGGER.swap(false, Ordering::Relaxed) {
+        send(Input::Release);
+        return swallow;
     }
     event
+}
+
+fn capture_begin_if_needed() {
+    if !CAP_ACTIVE.swap(true, Ordering::Relaxed) {
+        CAP_SEEN.store(0, Ordering::Relaxed);
+        CAP_KEY.store(false, Ordering::Relaxed);
+        CAP_SWALLOW_UP.store(-1, Ordering::Relaxed);
+        // A trigger held right now must not fire when it is released.
+        if TRIGGER.swap(false, Ordering::Relaxed) {
+            send(Input::Abort);
+        }
+    }
+}
+
+/// Recording a shortcut: a modifier changed.
+fn capture_flags(key: i64, flags: u64) {
+    capture_begin_if_needed();
+    let Some(i) = modifier_index(key) else { return };
+    let (_, bit, _, solo) = MODIFIERS[i];
+    if flags & bit != 0 {
+        CAP_SEEN.fetch_or(1 << i, Ordering::Relaxed);
+    }
+    trigger::capture_held(logical(flags));
+    let any_down = MODIFIERS.iter().any(|m| flags & m.1 != 0);
+    if !any_down {
+        if !CAP_KEY.load(Ordering::Relaxed) && CAP_SEEN.load(Ordering::Relaxed) == 1 << i {
+            trigger::capture_solo(solo);
+        }
+        CAP_SEEN.store(0, Ordering::Relaxed);
+        CAP_KEY.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Recording a shortcut: a key went down (swallowed by the caller).
+fn capture_key(key: i64, flags: u64) {
+    capture_begin_if_needed();
+    CAP_KEY.store(true, Ordering::Relaxed);
+    if trigger::capture_key(logical(flags), key as u16, key == KEY_ESCAPE) {
+        CAP_ACTIVE.store(false, Ordering::Relaxed);
+        CAP_SWALLOW_UP.store(key, Ordering::Relaxed);
+    }
 }
 
 /// Installs the tap on a dedicated thread that only runs its run loop, so a
@@ -242,7 +316,7 @@ pub fn start(tx: Sender<KeyEvent>) {
             CGEventTapEnable(port, true);
             log::info!("keyboard tap installed");
             if noticed {
-                crate::overlay::notice("chatty is ready: hold the trigger to dictate");
+                crate::overlay::notice("chatty is ready: press the shortcut to dictate");
             }
             CFRunLoopRun();
         })
